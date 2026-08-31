@@ -1,10 +1,10 @@
 #Requires -Version 5.1
-# Junction Nexus -- one-time sync/rebalance utility
+# Junction Nexus -- sync/rebalance utility (adapter over __\lib\nexus-core.ps1)
 # Reads store paths from .junction-config.json in the nexus root.
 # Usage:
-#   .\balance.ps1            -- show status and create missing junctions
-#   .\balance.ps1 -Rebalance -- also move models to equalise store sizes
-#   .\balance.ps1 -Move <ModelName> <DriveLabel>  -- move one model to a specific store
+#   .\balance.ps1                          -- show status and create missing junctions
+#   .\balance.ps1 -Rebalance               -- also move models to equalise store sizes
+#   .\balance.ps1 -Move <Model> -ToStore <Label>  -- move one model to a specific store
 
 param(
     [switch]$Rebalance,
@@ -15,6 +15,8 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+. (Join-Path $PSScriptRoot 'lib\nexus-core.ps1')
+
 $configPath = Join-Path $PSScriptRoot '..\junction-config.json'
 if (-not (Test-Path $configPath)) { Write-Error "Config not found: $configPath"; exit 1 }
 $cfg    = Get-Content $configPath -Raw | ConvertFrom-Json
@@ -22,46 +24,30 @@ $nexus  = $cfg.nexus
 $stores = @{}
 $cfg.stores.PSObject.Properties | ForEach-Object { $stores[$_.Name] = $_.Value }
 
-function Get-ModelSizeGB($path) {
-    $bytes = (Get-ChildItem $path -Recurse -File -EA SilentlyContinue | Measure-Object Length -Sum).Sum
-    return [math]::Round($bytes / 1GB, 2)
-}
-
-function Set-Junction($name, $targetPath) {
-    $jPath = Join-Path $nexus $name
-    if (Test-Path $jPath) { Remove-Item $jPath -Force -Recurse }
-    New-Item -ItemType Junction -Path $jPath -Target $targetPath | Out-Null
-    Write-Host "  junction: $name --> $targetPath"
-}
-
-function Move-ModelToStore($name, $destLabel) {
-    $destRoot = $stores[$destLabel]
-    $destPath = Join-Path $destRoot $name
-    # Find current physical location
-    $jPath = Join-Path $nexus $name
-    $j = Get-Item $jPath -Force -EA SilentlyContinue
-    $srcPath = if ($j -and $j.LinkType -eq 'Junction') { $j.Target -join '' } else { $jPath }
+function Move-ModelToStore {
+    param([string]$name, [string]$destLabel)
+    $destPath = Join-Path $stores[$destLabel] $name
+    $jPath    = Join-Path $nexus $name
+    $j        = Get-Item $jPath -Force -EA SilentlyContinue
+    $srcPath  = if ($j -and $j.LinkType -eq 'Junction') { $j.Target -join '' } else { $jPath }
 
     if ($srcPath -eq $destPath) { Write-Host "  $name already on $destLabel"; return }
     Write-Host "  Moving $name to $destLabel (this may take a while)..."
-    Move-Item $srcPath $destPath
-    Set-Junction $name $destPath
-    Write-Host "  Done."
+    $result = Move-NexusItem $srcPath $destPath
+    if ($result -eq 'moved') {
+        Set-NexusJunction $jPath $destPath
+        Write-Host "  Done."
+    }
 }
 
 # --- Status ---
 Write-Host "`n=== Store inventory ==="
-$inventory = @{}
+$inventory = Get-NexusInventory $stores
 foreach ($label in $stores.Keys) {
-    $path = $stores[$label]
-    $models = Get-ChildItem $path -Directory -EA SilentlyContinue
-    $totalGB = 0
-    foreach ($m in $models) {
-        $gb = Get-ModelSizeGB $m.FullName
-        $inventory[$m.Name] = @{ Drive=$label; Path=$m.FullName; GB=$gb }
-        $totalGB += $gb
-    }
-    Write-Host "  $label ($path): $($models.Count) models, $([math]::Round($totalGB,1)) GB"
+    $labelItems = @($inventory.GetEnumerator() | Where-Object { $_.Value.Label -eq $label })
+    $totalBytes = ($labelItems | ForEach-Object { $_.Value.Bytes } | Measure-Object -Sum).Sum
+    $totalGB    = [math]::Round($totalBytes / 1GB, 1)
+    Write-Host "  $label ($($stores[$label])): $($labelItems.Count) models, $totalGB GB"
 }
 
 # --- Sync: create missing junctions ---
@@ -70,7 +56,8 @@ $created = 0
 foreach ($name in $inventory.Keys) {
     $jPath = Join-Path $nexus $name
     if (-not (Test-Path $jPath)) {
-        Set-Junction $name $inventory[$name].Path
+        Set-NexusJunction $jPath $inventory[$name].Path
+        Write-Host "  junction: $name --> $($inventory[$name].Path)"
         $created++
     }
 }
@@ -78,12 +65,12 @@ if ($created -eq 0) { Write-Host "  All junctions present." }
 
 # --- Verify ---
 Write-Host "`n=== Verifying junctions ==="
-$broken = 0
-Get-ChildItem $nexus -Force | Where-Object { $_.LinkType -eq 'Junction' } | ForEach-Object {
-    $target = $_.Target -join ''
-    if (-not (Test-Path $target)) { Write-Host "  BROKEN: $($_.Name) --> $target"; $broken++ }
+$broken = Get-BrokenJunctions $nexus
+if ($broken.Count -eq 0) {
+    Write-Host "  All junctions healthy."
+} else {
+    foreach ($b in $broken) { Write-Host "  BROKEN: $($b.Name) --> $($b.TargetPath)" }
 }
-if ($broken -eq 0) { Write-Host "  All junctions healthy." }
 
 # --- Single model move ---
 if ($Move -and $ToStore) {
@@ -96,30 +83,29 @@ if ($Move -and $ToStore) {
 if ($Rebalance) {
     Write-Host "`n=== Rebalancing ==="
     $byDrive = @{}
-    foreach ($label in $stores.Keys) { $byDrive[$label] = @{ Models=@(); TotalGB=0 } }
+    foreach ($label in $stores.Keys) { $byDrive[$label] = @{ Models=@(); TotalGB=[double]0 } }
     foreach ($name in $inventory.Keys) {
-        $d = $inventory[$name].Drive
+        $d  = $inventory[$name].Label
+        $gb = [math]::Round($inventory[$name].Bytes / 1GB, 2)
         $byDrive[$d].Models += $name
-        $byDrive[$d].TotalGB += $inventory[$name].GB
+        $byDrive[$d].TotalGB += $gb
     }
 
-    # Sort drives by total size; move largest outlier model from heaviest to lightest
-    $sorted = $byDrive.GetEnumerator() | Sort-Object { $_.Value.TotalGB }
-    $lightest = $sorted | Select-Object -First 1
-    $heaviest = $sorted | Select-Object -Last 1
+    $sorted   = $byDrive.GetEnumerator() | Sort-Object { $_.Value.TotalGB }
+    $lightest = ($sorted | Select-Object -First 1).Key
+    $heaviest = ($sorted | Select-Object -Last 1).Key
 
-    $diff = $heaviest.Value.TotalGB - $lightest.Value.TotalGB
+    $diff = $byDrive[$heaviest].TotalGB - $byDrive[$lightest].TotalGB
     if ($diff -lt 5) {
-        Write-Host "  Stores are balanced within 5 GB (diff: $([math]::Round($diff,1)) GB). Nothing to do."
+        Write-Host "  Balanced within 5 GB (diff: $([math]::Round($diff,1)) GB). Nothing to do."
     } else {
-        # Find largest model on heaviest drive that fits within half the gap
-        $candidate = $heaviest.Value.Models |
-            ForEach-Object { [PSCustomObject]@{ Name=$_; GB=$inventory[$_].GB } } |
+        $candidate = $byDrive[$heaviest].Models |
+            ForEach-Object { [PSCustomObject]@{ Name=$_; GB=[math]::Round($inventory[$_].Bytes / 1GB, 2) } } |
             Where-Object { $_.GB -le ($diff / 2) } |
             Sort-Object GB -Descending | Select-Object -First 1
         if ($candidate) {
-            Write-Host "  Moving $($candidate.Name) ($($candidate.GB) GB): $($heaviest.Key) --> $($lightest.Key)"
-            Move-ModelToStore $candidate.Name $lightest.Key
+            Write-Host "  Moving $($candidate.Name) ($($candidate.GB) GB): $heaviest --> $lightest"
+            Move-ModelToStore $candidate.Name $lightest
         } else {
             Write-Host "  No single model can reduce imbalance. Use -Move <model> -ToStore <label> manually."
         }

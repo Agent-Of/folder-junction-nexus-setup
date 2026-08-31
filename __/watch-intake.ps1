@@ -1,14 +1,15 @@
 #Requires -Version 5.1
-# Junction Nexus -- auto-intake watcher
+# Junction Nexus -- LM Studio auto-intake watcher
+# Adapter over __\lib\nexus-core.ps1. LM Studio-specific concerns are isolated here:
+#   - download-completion detection (.part / size-stability heuristic)
+#   - model-directory naming exclusions
 # Runs at logon via Task Scheduler (see __\register-task.ps1).
-# Watches the nexus directory for newly downloaded model subdirectories,
-# waits for the download to finish, then moves the directory to the
-# lighter-loaded store drive and replaces it with an NTFS junction.
 # All paths are read from .junction-config.json in the nexus root.
 
 Set-StrictMode -Version Latest
 
-# Load config from nexus root (one level above __/)
+. (Join-Path $PSScriptRoot 'lib\nexus-core.ps1')
+
 $configPath = Join-Path $PSScriptRoot '..\junction-config.json'
 if (-not (Test-Path $configPath)) {
     Write-Error "Config not found: $configPath"
@@ -25,25 +26,6 @@ function Write-Log {
     $line = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $msg"
     try { Add-Content $log $line } catch {}
     Write-Host $line
-}
-
-function Get-StoreGB {
-    param([string]$storePath)
-    $total = 0
-    Get-ChildItem $storePath -Directory -EA SilentlyContinue | ForEach-Object {
-        $total += (Get-ChildItem $_.FullName -Recurse -File -EA SilentlyContinue |
-            Measure-Object Length -Sum).Sum
-    }
-    return [math]::Round($total / 1GB, 2)
-}
-
-function Get-TargetDrive {
-    $usage = @{}
-    foreach ($label in $stores.Keys) { $usage[$label] = Get-StoreGB $stores[$label] }
-    $target = ($usage.GetEnumerator() | Sort-Object Value | Select-Object -First 1).Key
-    $summary = ($usage.GetEnumerator() | ForEach-Object { "$($_.Key): $($_.Value)GB" }) -join '  '
-    Write-Log "Store usage -- $summary -- routing to ${target}:"
-    return $target
 }
 
 # Polls until no partial files exist AND file sizes are stable for 4 checks (~20s).
@@ -103,32 +85,19 @@ function Invoke-Intake {
 
     Wait-DownloadComplete $srcPath
 
-    $drive    = Get-TargetDrive
-    $destPath = Join-Path $stores[$drive] $modelName
+    $targetLabel = Get-LighterStore $stores
+    $summary = ($stores.Keys | ForEach-Object {
+        "$_: $([math]::Round((Get-StoreUsageBytes $stores[$_]) / 1GB, 2))GB"
+    }) -join '  '
+    Write-Log "Store usage -- $summary -- routing to ${targetLabel}:"
 
-    $moved = $false
-    for ($i = 1; $i -le 5; $i++) {
-        try {
-            if (-not (Test-Path $destPath)) {
-                Move-Item $srcPath $destPath -EA Stop
-                Write-Log "Moved $modelName to ${drive}:"
-            } else {
-                Write-Log "WARN: $modelName already exists on ${drive}: -- removing src and linking"
-                Remove-Item $srcPath -Recurse -Force -EA SilentlyContinue
-            }
-            $moved = $true; break
-        } catch {
-            Write-Log "  move attempt $i failed: $_"
-            Start-Sleep -Seconds 10
-        }
-    }
+    $destPath = Join-Path $stores[$targetLabel] $modelName
+    $result   = Move-NexusItem $srcPath $destPath { param($m) Write-Log $m }
 
-    if (-not $moved) {
-        Write-Log "ERROR: Could not move $modelName after 5 attempts -- leaving as-is"
-        return
-    }
+    # On conflict or error the source directory is left intact; no junction is created.
+    if ($result -ne 'moved') { return }
 
-    New-Item -ItemType Junction -Path $srcPath -Target $destPath | Out-Null
+    Set-NexusJunction $srcPath $destPath
     Write-Log "Junction created: $modelName --> $destPath"
 }
 
