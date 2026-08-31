@@ -1,0 +1,9 @@
+{
+  "nexus": "C:\\Users\\<USER>\\.lmstudio\\models\\<PUBLISHER>",
+  "stores": {
+    "D": "D:\\path\\to\\model\\store",
+    "E": "E:\\path\\to\\model\\store"
+  },
+  "preferredStore": "E",
+  "notes": "Set nexus to the LM Studio publisher folder you want to manage. Set each store to the equivalent folder on your external/secondary drives. preferredStore is the default target for new downloads when stores are equal in size."
+}
